@@ -109,6 +109,7 @@ struct BeautyParams {
 	float master_strength = 1.f;      ///< 总强度，乘到各分项上
 	float soften = 0.35f;             ///< 磨皮强度
 	float whiten = 0.20f;             ///< 美白强度
+	float blemish = 0.55f;            ///< 祛瑕疵（斑点/痘印局部拉回低频）
 	float slim_face = 0.f;            ///< 瘦脸（依赖关键点 Warp）
 	float big_eye = 0.f;              ///< 大眼（依赖关键点 Warp）
 	float detail_preserve = 0.50f;    ///< 高频细节保留，抑制“塑料脸”

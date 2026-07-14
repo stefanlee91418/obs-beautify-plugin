@@ -36,6 +36,7 @@ struct FilterContext {
 	gs_effect_t *effect = nullptr;
 	gs_eparam_t *soften_param = nullptr;
 	gs_eparam_t *whiten_param = nullptr;
+	gs_eparam_t *blemish_param = nullptr;
 	gs_eparam_t *master_param = nullptr;
 	gs_eparam_t *detail_param = nullptr;
 	gs_eparam_t *skin_param = nullptr;

@@ -1,5 +1,9 @@
 //==============================================================================
-// beautify.effect — 肤色 mask + 五官避让 + 大眼/瘦脸 Warp
+// beautify.effect — 导向滤波 + 频率分离 + 局部祛瑕疵 + 美白/Warp
+//
+// 1) 亮度引导局部线性（简化 Guided）→ 保边磨皮底
+// 2) LF / MF / HF 三层频率分离；美白只作用 LF
+// 3) 祛瑕疵：检测相对 LF 的暗斑/红斑，掐掉残差并强拉回 LF
 //==============================================================================
 
 uniform float4x4 ViewProj;
@@ -7,6 +11,7 @@ uniform texture2d image;
 
 uniform float soften;
 uniform float whiten;
+uniform float blemish;
 uniform float master_strength;
 uniform float detail_preserve;
 uniform float skin_sensitivity;
@@ -16,14 +21,14 @@ uniform float texture_width;
 uniform float texture_height;
 
 uniform float landmark_valid;
-uniform float4 face_box;      // x, y, w, h
-uniform float4 left_eye_roi;  // cx, cy, rx, ry
+uniform float4 face_box;
+uniform float4 left_eye_roi;
 uniform float4 right_eye_roi;
 uniform float4 mouth_roi;
 uniform float protect_features;
 
-uniform float slim_face; // [0,1]
-uniform float big_eye;   // [0,1]
+uniform float slim_face;
+uniform float big_eye;
 
 sampler_state def_sampler {
 	Filter   = Linear;
@@ -56,9 +61,14 @@ float2 safe_pixel_size()
 	return float2(1.0 / w, 1.0 / h);
 }
 
+float luma(float3 rgb)
+{
+	return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
 float3 rgb_to_ycbcr(float3 rgb)
 {
-	float y = dot(rgb, float3(0.299, 0.587, 0.114));
+	float y = luma(rgb);
 	float cb = (rgb.b - y) * 0.564 + 0.5;
 	float cr = (rgb.r - y) * 0.713 + 0.5;
 	return float3(y, cb, cr);
@@ -82,23 +92,23 @@ float skin_likelihood(float3 rgb, float sensitivity)
 	float cb = ycc.y;
 	float cr = ycc.z;
 
-	float y_w = smoothstep(0.05, 0.18, y) * (1.0 - smoothstep(0.92, 0.99, y));
-	float cb_half = lerp(0.06, 0.12, sensitivity);
-	float cr_half = lerp(0.05, 0.11, sensitivity);
-	float cb_w = 1.0 - smoothstep(cb_half * 0.35, cb_half, abs(cb - 0.42));
-	float cr_w = 1.0 - smoothstep(cr_half * 0.35, cr_half, abs(cr - 0.60));
-	float rgb_w = smoothstep(0.0, 0.08, rgb.r - rgb.g) *
-		      smoothstep(-0.05, 0.06, rgb.g - rgb.b);
-	return saturate(cb_w * cr_w * y_w * lerp(0.65, 1.0, rgb_w));
+	float y_w = smoothstep(0.02, 0.12, y) * (1.0 - smoothstep(0.94, 0.995, y));
+	float cb_half = lerp(0.10, 0.18, sensitivity);
+	float cr_half = lerp(0.09, 0.17, sensitivity);
+	float cb_w = 1.0 - smoothstep(cb_half * 0.25, cb_half, abs(cb - 0.42));
+	float cr_w = 1.0 - smoothstep(cr_half * 0.25, cr_half, abs(cr - 0.58));
+	float rgb_w = smoothstep(-0.04, 0.06, rgb.r - rgb.g) *
+		      smoothstep(-0.08, 0.05, rgb.g - rgb.b);
+	return saturate(y_w * cb_w * cr_w * lerp(0.75, 1.0, rgb_w));
 }
 
 float face_prior_fallback(float2 uv, float priority)
 {
-	float2 center = float2(0.50, 0.38);
-	float2 radius = float2(0.30, 0.36);
+	float2 center = float2(0.50, 0.40);
+	float2 radius = float2(0.38, 0.44);
 	float2 d = (uv - center) / radius;
 	float ell = 1.0 - saturate(dot(d, d));
-	ell = smoothstep(0.0, 0.85, ell);
+	ell = smoothstep(0.0, 0.75, ell);
 	return lerp(1.0, ell, saturate(priority));
 }
 
@@ -108,20 +118,16 @@ float soft_ellipse(float2 uv, float4 roi)
 	float2 r = float2(max(roi.z, 0.001), max(roi.w, 0.001));
 	float2 d = (uv - c) / r;
 	float e = 1.0 - saturate(dot(d, d));
-	return smoothstep(0.0, 0.65, e);
+	return smoothstep(0.0, 0.55, e);
 }
 
 float landmark_face_mask(float2 uv, float4 box)
 {
 	float2 c = box.xy + box.zw * 0.5;
-	float2 r = box.zw * float2(0.58, 0.62);
+	float2 r = box.zw * float2(0.62, 0.68);
 	return soft_ellipse(uv, float4(c, r));
 }
 
-/**
- * 大眼：在眼周把采样点往瞳孔方向收缩 → 画面看起来放大。
- * amount 建议 0~1，内部限制最大放大约 30%。
- */
 float2 warp_big_eye(float2 uv, float4 eye, float amount)
 {
 	float am = saturate(amount);
@@ -136,10 +142,6 @@ float2 warp_big_eye(float2 uv, float4 eye, float amount)
 	return c + (uv - c) * mag;
 }
 
-/**
- * 瘦脸：在脸颊纵向条带内，把水平采样点往脸中线拉。
- * 不依赖额外 cheek 点，用 face_box + 眼部高度估脸颊带。
- */
 float2 warp_slim_face(float2 uv, float4 box, float amount)
 {
 	float am = saturate(amount);
@@ -151,13 +153,11 @@ float2 warp_slim_face(float2 uv, float4 box, float amount)
 	float2 mid = origin + size * 0.5;
 
 	float ny = (uv.y - origin.y) / max(size.y, 0.001);
-	// 脸颊大致在眼睛下方到嘴上方
 	float band = smoothstep(0.28, 0.42, ny) * (1.0 - smoothstep(0.68, 0.82, ny));
-
 	float nx = abs(uv.x - mid.x) / max(size.x * 0.5, 0.001);
 	float side = smoothstep(0.15, 0.45, nx) * (1.0 - smoothstep(0.95, 1.25, nx));
-
 	float weight = band * side;
+
 	float2 out_uv = uv;
 	out_uv.x = uv.x - (uv.x - mid.x) * am * 0.42 * weight;
 	return out_uv;
@@ -173,74 +173,287 @@ float2 apply_warp(float2 uv)
 	return saturate(w);
 }
 
-float4 sample_blur(float2 uv)
+/**
+ * 采样累加：空间权重盒式核（为 mean / var 服务）。
+ * 返回打包：累加在外部完成，这里只取样本。
+ */
+float3 sample_rgb(float2 uv, float2 offset)
 {
-	float2 ps = safe_pixel_size() * 1.5;
-	float4 c = image.Sample(def_sampler, uv) * 4.0;
-	c += image.Sample(def_sampler, uv + float2(-ps.x, 0));
-	c += image.Sample(def_sampler, uv + float2(ps.x, 0));
-	c += image.Sample(def_sampler, uv + float2(0, -ps.y));
-	c += image.Sample(def_sampler, uv + float2(0, ps.y));
-	c += image.Sample(def_sampler, uv + float2(-ps.x, -ps.y)) * 0.5;
-	c += image.Sample(def_sampler, uv + float2(ps.x, -ps.y)) * 0.5;
-	c += image.Sample(def_sampler, uv + float2(-ps.x, ps.y)) * 0.5;
-	c += image.Sample(def_sampler, uv + float2(ps.x, ps.y)) * 0.5;
-	return c / 10.0;
+	return image.Sample(def_sampler, uv + offset).rgb;
+}
+
+/**
+ * 简化导向滤波（亮度引导的局部线性模型）。
+ * eps 越大 → a 越小 → 越接近局部均值 → 磨皮更强。
+ */
+float3 guided_lowfreq(float2 uv, float3 center, float amount)
+{
+	float am = saturate(amount);
+	float2 ps = safe_pixel_size();
+	float radius = lerp(3.0, 15.0, am);
+	// 亮度域方差正则：控制保边/磨皮平衡
+	float eps = lerp(0.00035, 0.014, am);
+
+	float cy = luma(center);
+	float3 sum_rgb = center;
+	float sum_y = cy;
+	float sum_y2 = cy * cy;
+	float wsum = 1.0;
+
+	float2 o1 = ps * radius * 0.35;
+	float2 o2 = ps * radius * 0.65;
+	float2 o3 = ps * radius;
+
+	float3 s;
+	float y;
+	float w;
+
+	// ---- 内圈 ----
+	s = sample_rgb(uv, float2(-o1.x, 0.0)); y = luma(s); w = 1.00;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, 0.0)); y = luma(s); w = 1.00;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, -o1.y)); y = luma(s); w = 1.00;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, o1.y)); y = luma(s); w = 1.00;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o1.x, -o1.y)); y = luma(s); w = 0.90;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, -o1.y)); y = luma(s); w = 0.90;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o1.x, o1.y)); y = luma(s); w = 0.90;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, o1.y)); y = luma(s); w = 0.90;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+
+	// ---- 中圈 ----
+	s = sample_rgb(uv, float2(-o2.x, 0.0)); y = luma(s); w = 0.70;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, 0.0)); y = luma(s); w = 0.70;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, -o2.y)); y = luma(s); w = 0.70;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, o2.y)); y = luma(s); w = 0.70;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o2.x, -o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, -o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o2.x, o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+
+	// ---- 外圈：拉大平坦区平滑半径 ----
+	s = sample_rgb(uv, float2(-o3.x, 0.0)); y = luma(s); w = 0.40;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o3.x, 0.0)); y = luma(s); w = 0.40;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, -o3.y)); y = luma(s); w = 0.40;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, o3.y)); y = luma(s); w = 0.40;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o3.x, -o3.y)); y = luma(s); w = 0.28;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o3.x, -o3.y)); y = luma(s); w = 0.28;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o3.x, o3.y)); y = luma(s); w = 0.28;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o3.x, o3.y)); y = luma(s); w = 0.28;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+
+	float inv = 1.0 / max(wsum, 0.0001);
+	float3 mean_rgb = sum_rgb * inv;
+	float mean_y = sum_y * inv;
+	float var_y = max(sum_y2 * inv - mean_y * mean_y, 0.0);
+
+	// a→0 平坦磨皮；a→1 边缘保真
+	float a = var_y / (var_y + eps);
+	return mean_rgb + (center - mean_rgb) * a;
+}
+
+/**
+ * 中频估计：较小半径的导向结果，用于三层频率分离。
+ * 中频多保留一点「体积感」，只用力抹更高频毛孔。
+ */
+float3 guided_midfreq(float2 uv, float3 center, float amount)
+{
+	float am = saturate(amount) * 0.55;
+	float2 ps = safe_pixel_size();
+	float radius = lerp(1.5, 6.0, saturate(amount));
+	float eps = lerp(0.00025, 0.006, am);
+
+	float cy = luma(center);
+	float3 sum_rgb = center;
+	float sum_y = cy;
+	float sum_y2 = cy * cy;
+	float wsum = 1.0;
+
+	float2 o1 = ps * radius * 0.5;
+	float2 o2 = ps * radius;
+
+	float3 s;
+	float y;
+	float w;
+
+	s = sample_rgb(uv, float2(-o1.x, 0.0)); y = luma(s); w = 1.0;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, 0.0)); y = luma(s); w = 1.0;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, -o1.y)); y = luma(s); w = 1.0;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, o1.y)); y = luma(s); w = 1.0;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o1.x, -o1.y)); y = luma(s); w = 0.8;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, -o1.y)); y = luma(s); w = 0.8;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o1.x, o1.y)); y = luma(s); w = 0.8;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o1.x, o1.y)); y = luma(s); w = 0.8;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+
+	s = sample_rgb(uv, float2(-o2.x, 0.0)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, 0.0)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, -o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(0.0, o2.y)); y = luma(s); w = 0.55;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o2.x, -o2.y)); y = luma(s); w = 0.35;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, -o2.y)); y = luma(s); w = 0.35;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(-o2.x, o2.y)); y = luma(s); w = 0.35;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+	s = sample_rgb(uv, float2(o2.x, o2.y)); y = luma(s); w = 0.35;
+	sum_rgb += s * w; sum_y += y * w; sum_y2 += y * y * w; wsum += w;
+
+	float inv = 1.0 / max(wsum, 0.0001);
+	float3 mean_rgb = sum_rgb * inv;
+	float mean_y = sum_y * inv;
+	float var_y = max(sum_y2 * inv - mean_y * mean_y, 0.0);
+	float a = var_y / (var_y + eps);
+	return mean_rgb + (center - mean_rgb) * a;
+}
+
+/**
+ * 瑕疵权重：相对低频底的局部异常。
+ * - 偏暗斑点（痘印/雀斑）
+ * - 相对更红的局部
+ * - 抑制结构性起伏（五官/阴影体积，避免整块脸被抹平）
+ */
+float blemish_weight(float3 I, float3 LF, float3 MF)
+{
+	float3 residual = I - LF;
+	float dark = luma(LF) - luma(I);
+	float dark_w = smoothstep(0.012, 0.055, dark);
+
+	float rlen = length(residual);
+	float color_w = smoothstep(0.018, 0.075, rlen);
+
+	float3 ycc_i = rgb_to_ycbcr(I);
+	float3 ycc_lf = rgb_to_ycbcr(LF);
+	float red_w = smoothstep(0.008, 0.035, ycc_i.z - ycc_lf.z) *
+		      smoothstep(0.008, 0.04, dark);
+
+	float spot = saturate(dark_w * 1.25 + color_w * 0.55 + red_w * 1.1);
+
+	// 中频大 = 脸部体积/结构，不当作瑕疵
+	float structure = saturate(length(MF) * 10.0);
+	spot *= 1.0 - structure * 0.80;
+
+	return saturate(spot);
 }
 
 float3 whiten_skin(float3 rgb, float amount)
 {
+	float a = saturate(amount);
+	if (a < 0.001)
+		return rgb;
+
 	float3 ycc = rgb_to_ycbcr(rgb);
-	float mid = smoothstep(0.12, 0.82, ycc.x);
-	ycc.x = saturate(ycc.x + amount * 0.18 * mid);
-	ycc.y = lerp(ycc.y, 0.50, amount * 0.12 * mid);
-	ycc.z = lerp(ycc.z, 0.54, amount * 0.10 * mid);
-	return ycbcr_to_rgb(ycc);
+	float mid = smoothstep(0.08, 0.88, ycc.x) * (1.0 - smoothstep(0.88, 0.98, ycc.x));
+	ycc.x = saturate(ycc.x + a * 0.30 * mid);
+	ycc.y = lerp(ycc.y, 0.50, a * 0.26 * mid);
+	ycc.z = lerp(ycc.z, 0.545, a * 0.20 * mid);
+	float3 out_rgb = ycbcr_to_rgb(ycc);
+	out_rgb = lerp(out_rgb, saturate(out_rgb * 1.05 + 0.015), a * mid * 0.5);
+	return out_rgb;
+}
+
+float build_beauty_mask(float2 uv, float3 rgb)
+{
+	float skin = skin_likelihood(rgb, skin_sensitivity);
+	float2 ps = safe_pixel_size();
+	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(-ps.x, 0)).rgb, skin_sensitivity);
+	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(ps.x, 0)).rgb, skin_sensitivity);
+	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(0, -ps.y)).rgb, skin_sensitivity);
+	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(0, ps.y)).rgb, skin_sensitivity);
+	skin = saturate(skin / 5.0);
+
+	float fallback = face_prior_fallback(uv, face_priority);
+	float lm_face = landmark_face_mask(uv, face_box);
+
+	float mask;
+	if (landmark_valid > 0.5) {
+		mask = lm_face * lerp(0.55, 1.0, skin);
+	} else {
+		mask = skin * fallback;
+		mask = smoothstep(0.08, 0.75, mask);
+	}
+
+	float eye_l = soft_ellipse(uv, left_eye_roi);
+	float eye_r = soft_ellipse(uv, right_eye_roi);
+	float mouth_m = soft_ellipse(uv, mouth_roi);
+	float features = max(eye_l, max(eye_r, mouth_m));
+	mask *= 1.0 - features * saturate(protect_features) * saturate(landmark_valid) * 0.92;
+	return saturate(mask);
 }
 
 float4 PSBeautify(VertOut vert_in) : TARGET
 {
 	float2 uv0 = vert_in.uv;
 	float2 uv = apply_warp(uv0);
-	float2 ps = safe_pixel_size();
 
-	float4 orig = image.Sample(def_sampler, uv);
-
-	float mask = skin_likelihood(orig.rgb, skin_sensitivity);
-	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(-ps.x, 0)).rgb, skin_sensitivity);
-	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(ps.x, 0)).rgb, skin_sensitivity);
-	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(0, -ps.y)).rgb, skin_sensitivity);
-	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(0, ps.y)).rgb, skin_sensitivity);
-	mask = saturate(mask / 5.0);
-
-	float fallback = face_prior_fallback(uv, face_priority);
-	float lm_face = landmark_face_mask(uv, face_box);
-	float face_w = lerp(fallback, lm_face, saturate(landmark_valid));
-	mask *= face_w;
-
-	float eye_l = soft_ellipse(uv, left_eye_roi);
-	float eye_r = soft_ellipse(uv, right_eye_roi);
-	float mouth_m = soft_ellipse(uv, mouth_roi);
-	float features = max(eye_l, max(eye_r, mouth_m));
-	mask *= 1.0 - features * saturate(protect_features) * saturate(landmark_valid);
-
-	mask = smoothstep(0.05, 0.92, saturate(mask));
-
-	float4 mask_view = float4(mask, mask, mask, orig.a);
+	float4 orig4 = image.Sample(def_sampler, uv);
+	float3 I = orig4.rgb;
+	float mask = build_beauty_mask(uv, I);
+	float4 mask_view = float4(mask, mask, mask, orig4.a);
 
 	float strength = saturate(master_strength);
-	float4 blurred = sample_blur(uv);
-	float3 detail = orig.rgb - blurred.rgb;
-	float3 softened = blurred.rgb + detail * saturate(detail_preserve);
+	float soften_amt = saturate(soften * strength);
+	float whiten_amt = saturate(whiten * strength);
+	float blemish_amt = saturate(blemish * strength);
 
-	float soften_w = saturate(soften * strength) * mask;
-	float3 color = lerp(orig.rgb, softened, soften_w);
+	// 祛瑕疵需要足够平滑的 LF；即使磨皮滑条较低也抬一档导向
+	float guide_amt = max(soften_amt, max(whiten_amt * 0.45, blemish_amt * 0.85));
+	guide_amt = max(guide_amt, 0.001);
 
-	float whiten_w = saturate(whiten * strength) * mask;
-	float3 whitened = whiten_skin(color, whiten_w);
-	color = lerp(color, whitened, whiten_w);
+	float3 LF = guided_lowfreq(uv, I, guide_amt);
+	float3 MF_full = guided_midfreq(uv, I, guide_amt);
+	float3 MF = MF_full - LF;
+	float3 HF = I - MF_full;
 
-	float4 beauty = float4(color, orig.a);
+	float spot = blemish_weight(I, LF, MF);
+	float heal = saturate(spot * blemish_amt * mask);
+
+	// 磨皮：瑕疵处更狠地掐掉中/高频残差
+	float mid_keep = lerp(0.92, 0.55, soften_amt);
+	float hf_keep = lerp(1.0, saturate(detail_preserve), soften_amt);
+	mid_keep *= 1.0 - heal * 0.65;
+	hf_keep *= 1.0 - heal * 0.92;
+
+	// 美白打在低频；瑕疵区再向干净 LF 强拉（疗伤笔）
+	float3 LF_w = whiten_skin(LF, whiten_amt * mask);
+	float3 rebuilt = LF_w + MF * mid_keep + HF * hf_keep;
+	rebuilt = lerp(rebuilt, LF_w, heal * 0.85);
+
+	float mix_w = saturate(mask * max(soften_amt, max(whiten_amt, blemish_amt)));
+	float3 color = lerp(I, rebuilt, mix_w);
+
+	float4 beauty = float4(color, orig4.a);
 	return lerp(beauty, mask_view, step(0.5, show_mask));
 }
 

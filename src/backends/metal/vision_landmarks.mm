@@ -105,12 +105,12 @@ std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
 			if (mouth.empty())
 				mouth = region_points(landmarks.innerLips, box);
 
-			lm.left_eye = make_part_roi(left_eye, 1.55f, 0.018f);
-			lm.right_eye = make_part_roi(right_eye, 1.55f, 0.018f);
-			lm.mouth = make_part_roi(mouth, 1.45f, 0.022f);
-			// 嘴部纵向稍放大，盖住嘴唇边缘
+			// pad 略紧：保护五官但不掏空大半张脸，否则磨皮/美白几乎看不见
+			lm.left_eye = make_part_roi(left_eye, 1.25f, 0.014f);
+			lm.right_eye = make_part_roi(right_eye, 1.25f, 0.014f);
+			lm.mouth = make_part_roi(mouth, 1.20f, 0.016f);
 			if (lm.mouth.valid)
-				lm.mouth.radius.y *= 1.15f;
+				lm.mouth.radius.y *= 1.08f;
 
 			lm.has_parts = lm.left_eye.valid || lm.right_eye.valid ||
 				       lm.mouth.valid;

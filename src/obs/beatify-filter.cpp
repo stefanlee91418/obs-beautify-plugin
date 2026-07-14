@@ -33,6 +33,7 @@ BeautyParams params_from_settings(obs_data_t *settings)
 		static_cast<float>(obs_data_get_double(settings, "master_strength"));
 	p.soften = static_cast<float>(obs_data_get_double(settings, "soften"));
 	p.whiten = static_cast<float>(obs_data_get_double(settings, "whiten"));
+	p.blemish = static_cast<float>(obs_data_get_double(settings, "blemish"));
 	p.slim_face = static_cast<float>(obs_data_get_double(settings, "slim_face"));
 	p.big_eye = static_cast<float>(obs_data_get_double(settings, "big_eye"));
 	p.detail_preserve =
@@ -85,6 +86,7 @@ void destroy_graphics_resources(FilterContext *ctx)
 
 	ctx->soften_param = nullptr;
 	ctx->whiten_param = nullptr;
+	ctx->blemish_param = nullptr;
 	ctx->master_param = nullptr;
 	ctx->detail_param = nullptr;
 	ctx->skin_param = nullptr;
@@ -287,6 +289,7 @@ void bind_effect_params(FilterContext *ctx)
 {
 	ctx->soften_param = gs_effect_get_param_by_name(ctx->effect, "soften");
 	ctx->whiten_param = gs_effect_get_param_by_name(ctx->effect, "whiten");
+	ctx->blemish_param = gs_effect_get_param_by_name(ctx->effect, "blemish");
 	ctx->master_param =
 		gs_effect_get_param_by_name(ctx->effect, "master_strength");
 	ctx->detail_param =
@@ -345,7 +348,7 @@ void *filter_create(obs_data_t *settings, obs_source_t *source)
 		return nullptr;
 	}
 
-	blog(LOG_INFO, "[beatify] backend: %s (Vision ROI protect features)",
+	blog(LOG_INFO, "[beatify] backend: %s (guided + frequency separation)",
 	     ctx->pipeline->backend_summary());
 	return ctx;
 }
@@ -377,11 +380,12 @@ void filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_bool(settings, "enabled", true);
 	obs_data_set_default_double(settings, "master_strength", 1.0);
-	obs_data_set_default_double(settings, "soften", 0.50);
-	obs_data_set_default_double(settings, "whiten", 0.28);
+	obs_data_set_default_double(settings, "soften", 0.60);
+	obs_data_set_default_double(settings, "whiten", 0.40);
+	obs_data_set_default_double(settings, "blemish", 0.70);
 	obs_data_set_default_double(settings, "slim_face", 0.15);
 	obs_data_set_default_double(settings, "big_eye", 0.20);
-	obs_data_set_default_double(settings, "detail_preserve", 0.55);
+	obs_data_set_default_double(settings, "detail_preserve", 0.42);
 	obs_data_set_default_double(settings, "skin_sensitivity", 0.55);
 	obs_data_set_default_double(settings, "face_priority", 0.70);
 	obs_data_set_default_bool(settings, "show_mask", false);
@@ -407,6 +411,8 @@ obs_properties_t *filter_properties(void *data)
 	obs_properties_add_float_slider(props, "soften", obs_module_text("Soften"), 0.0,
 					1.0, 0.01);
 	obs_properties_add_float_slider(props, "whiten", obs_module_text("Whiten"), 0.0,
+					1.0, 0.01);
+	obs_properties_add_float_slider(props, "blemish", obs_module_text("Blemish"), 0.0,
 					1.0, 0.01);
 	obs_properties_add_float_slider(props, "slim_face", obs_module_text("SlimFace"),
 					0.0, 1.0, 0.01);
@@ -467,9 +473,9 @@ void filter_video_render(void *data, gs_effect_t *)
 		return;
 	}
 
-	if (!ctx->soften_param || !ctx->whiten_param || !ctx->master_param ||
-	    !ctx->detail_param || !ctx->skin_param || !ctx->face_param ||
-	    !ctx->show_mask_param || !ctx->tex_width_param ||
+	if (!ctx->soften_param || !ctx->whiten_param || !ctx->blemish_param ||
+	    !ctx->master_param || !ctx->detail_param || !ctx->skin_param ||
+	    !ctx->face_param || !ctx->show_mask_param || !ctx->tex_width_param ||
 	    !ctx->tex_height_param || !ctx->landmark_valid_param ||
 	    !ctx->face_box_param || !ctx->left_eye_param || !ctx->right_eye_param ||
 	    !ctx->mouth_param || !ctx->protect_features_param ||
@@ -530,6 +536,7 @@ void filter_video_render(void *data, gs_effect_t *)
 
 	gs_effect_set_float(ctx->soften_param, ctx->params.soften);
 	gs_effect_set_float(ctx->whiten_param, ctx->params.whiten);
+	gs_effect_set_float(ctx->blemish_param, ctx->params.blemish);
 	gs_effect_set_float(ctx->master_param, ctx->params.master_strength);
 	gs_effect_set_float(ctx->detail_param, ctx->params.detail_preserve);
 	gs_effect_set_float(ctx->skin_param, ctx->params.skin_sensitivity);
