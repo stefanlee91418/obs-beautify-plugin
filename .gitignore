@@ -13,3 +13,5 @@
 *.dylib
 *.pdb
 .DS_Store
+/data/models/*.onnx
+/data/models/*.tmp

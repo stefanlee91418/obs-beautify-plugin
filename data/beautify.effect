@@ -1,9 +1,5 @@
 //==============================================================================
-// beautify.effect — 导向滤波 + 频率分离 + 局部祛瑕疵 + 美白/Warp
-//
-// 1) 亮度引导局部线性（简化 Guided）→ 保边磨皮底
-// 2) LF / MF / HF 三层频率分离；美白只作用 LF
-// 3) 祛瑕疵：检测相对 LF 的暗斑/红斑，掐掉残差并强拉回 LF
+// beautify.effect — 导向滤波 + 频率分离 + 分区解析 + 网格 Warp
 //==============================================================================
 
 uniform float4x4 ViewProj;
@@ -29,6 +25,16 @@ uniform float protect_features;
 
 uniform float slim_face;
 uniform float big_eye;
+uniform float chin;
+uniform float4 chin_roi;
+uniform float4 left_cheek_roi;
+uniform float4 right_cheek_roi;
+
+uniform float parsing_strength;
+uniform float parsing_valid;
+uniform float contour_protect_valid;
+uniform float4 parsing_face_box;
+uniform texture2d parsing_mask;
 
 sampler_state def_sampler {
 	Filter   = Linear;
@@ -135,14 +141,52 @@ float2 warp_big_eye(float2 uv, float4 eye, float amount)
 		return uv;
 
 	float2 c = eye.xy;
-	float2 r = eye.zw * 2.2;
+	float2 r = eye.zw * 2.35;
 	float2 d = (uv - c) / float2(max(r.x, 0.001), max(r.y, 0.001));
-	float fall = 1.0 - smoothstep(0.0, 1.0, dot(d, d));
-	float mag = 1.0 - am * 0.30 * fall;
+	float rr = dot(d, d);
+	float fall = 1.0 - smoothstep(0.0, 1.0, rr);
+	// 网格式径向：采样向中心收，外观放大
+	float mag = 1.0 - am * 0.34 * fall * fall;
 	return c + (uv - c) * mag;
 }
 
-float2 warp_slim_face(float2 uv, float4 box, float amount)
+/** 脸颊控制点向面中线拉：采样外推 → 视觉变窄。 */
+float2 warp_cheek_slim(float2 uv, float4 cheek, float2 face_mid, float amount)
+{
+	float am = saturate(amount);
+	if (am < 0.001 || cheek.z < 0.0005 || cheek.w < 0.0005)
+		return uv;
+
+	float2 c = cheek.xy;
+	float2 r = cheek.zw * float2(2.15, 2.0);
+	float2 d = (uv - c) / float2(max(r.x, 0.001), max(r.y, 0.001));
+	float fall = 1.0 - smoothstep(0.0, 1.0, length(d));
+	fall *= fall;
+	float dx = uv.x - face_mid.x;
+	// 采样向面中线 → 脸颊视觉内收
+	return float2(uv.x - dx * am * 0.52 * fall, uv.y);
+}
+
+/** 下巴上提 + 轻微收尖。 */
+float2 warp_chin(float2 uv, float4 chin_ctrl, float2 face_mid, float amount)
+{
+	float am = saturate(amount);
+	if (am < 0.001 || chin_ctrl.z < 0.0005 || chin_ctrl.w < 0.0005)
+		return uv;
+
+	float2 c = chin_ctrl.xy;
+	float2 r = chin_ctrl.zw * float2(1.9, 1.85);
+	float2 d = (uv - c) / float2(max(r.x, 0.001), max(r.y, 0.001));
+	float fall = 1.0 - smoothstep(0.0, 1.0, length(d));
+	fall *= fall;
+	// 采样偏下 → 下巴上提；x 向中线收尖
+	float2 out_uv = uv;
+	out_uv.y = uv.y + am * 0.28 * fall * chin_ctrl.w;
+	out_uv.x = uv.x - (uv.x - face_mid.x) * am * 0.22 * fall;
+	return out_uv;
+}
+
+float2 warp_slim_face_band(float2 uv, float4 box, float amount)
 {
 	float am = saturate(amount);
 	if (am < 0.001 || box.z < 0.01 || box.w < 0.01)
@@ -159,7 +203,7 @@ float2 warp_slim_face(float2 uv, float4 box, float amount)
 	float weight = band * side;
 
 	float2 out_uv = uv;
-	out_uv.x = uv.x - (uv.x - mid.x) * am * 0.42 * weight;
+	out_uv.x = uv.x - (uv.x - mid.x) * am * 0.28 * weight;
 	return out_uv;
 }
 
@@ -167,9 +211,15 @@ float2 apply_warp(float2 uv)
 {
 	float strength = saturate(master_strength) * saturate(landmark_valid);
 	float2 w = uv;
+	float2 face_mid = face_box.xy + face_box.zw * 0.5;
+
 	w = warp_big_eye(w, left_eye_roi, big_eye * strength);
 	w = warp_big_eye(w, right_eye_roi, big_eye * strength);
-	w = warp_slim_face(w, face_box, slim_face * strength);
+	w = warp_cheek_slim(w, left_cheek_roi, face_mid, slim_face * strength);
+	w = warp_cheek_slim(w, right_cheek_roi, face_mid, slim_face * strength);
+	// 无脸颊 ROI 时保留带宽瘦脸兜底（cheek 半径会为 0）
+	w = warp_slim_face_band(w, face_box, slim_face * strength * 0.45);
+	w = warp_chin(w, chin_roi, face_mid, chin * strength);
 	return saturate(w);
 }
 
@@ -367,23 +417,75 @@ float blemish_weight(float3 I, float3 LF, float3 MF)
 	return saturate(spot);
 }
 
+/**
+ * 自然美白：只做轻量明度塑形 + 极弱暖色统一。
+ * 避免整脸 Cb/Cr 拉齐导致的「半透明白面罩」。
+ */
 float3 whiten_skin(float3 rgb, float amount)
 {
 	float a = saturate(amount);
 	if (a < 0.001)
 		return rgb;
 
+	// 滑条非线性：中段更克制
+	float t = a * a * (3.0 - 2.0 * a);
+	t *= 0.72;
+
 	float3 ycc = rgb_to_ycbcr(rgb);
-	float mid = smoothstep(0.08, 0.88, ycc.x) * (1.0 - smoothstep(0.88, 0.98, ycc.x));
-	ycc.x = saturate(ycc.x + a * 0.30 * mid);
-	ycc.y = lerp(ycc.y, 0.50, a * 0.26 * mid);
-	ycc.z = lerp(ycc.z, 0.545, a * 0.20 * mid);
-	float3 out_rgb = ycbcr_to_rgb(ycc);
-	out_rgb = lerp(out_rgb, saturate(out_rgb * 1.05 + 0.015), a * mid * 0.5);
-	return out_rgb;
+	float y = ycc.x;
+	// 只抬阴影/中间调，高光与过暗区保护
+	float zone = smoothstep(0.10, 0.32, y) * (1.0 - smoothstep(0.58, 0.88, y));
+	// 保留局部明暗对比：按 (1-y) 填暗部，不做整体盖白
+	float lift = t * zone * 0.11 * (1.0 - y);
+	y = saturate(y + lift);
+
+	// 轻微对比回弹，避免发灰发平
+	float mid_y = 0.45;
+	y = saturate(mid_y + (y - mid_y) * (1.0 + t * zone * 0.08));
+
+	float2 chroma = float2(ycc.y, ycc.z);
+	// 顺着原肤色方向微暖，绝不强行并到同一锚点
+	float2 warm = float2(0.448, 0.552);
+	chroma = lerp(chroma, chroma + (warm - float2(0.5, 0.5)) * 0.04, t * zone * 0.35);
+	chroma = 0.5 + (chroma - 0.5) * (1.0 - t * zone * 0.05);
+
+	ycc.x = y;
+	ycc.y = chroma.x;
+	ycc.z = chroma.y;
+	return ycbcr_to_rgb(ycc);
 }
 
-float build_beauty_mask(float2 uv, float3 rgb)
+/** soft-light 叠一层极淡亮度，替代「白半透明层」感 */
+float3 soft_light_blend(float3 base, float3 blend)
+{
+	float3 res;
+	res.x = (blend.x < 0.5)
+		? (2.0 * base.x * blend.x + base.x * base.x * (1.0 - 2.0 * blend.x))
+		: (2.0 * base.x * (1.0 - blend.x) + sqrt(max(base.x, 1e-4)) * (2.0 * blend.x - 1.0));
+	res.y = (blend.y < 0.5)
+		? (2.0 * base.y * blend.y + base.y * base.y * (1.0 - 2.0 * blend.y))
+		: (2.0 * base.y * (1.0 - blend.y) + sqrt(max(base.y, 1e-4)) * (2.0 * blend.y - 1.0));
+	res.z = (blend.z < 0.5)
+		? (2.0 * base.z * blend.z + base.z * base.z * (1.0 - 2.0 * blend.z))
+		: (2.0 * base.z * (1.0 - blend.z) + sqrt(max(base.z, 1e-4)) * (2.0 * blend.z - 1.0));
+	return saturate(res);
+}
+
+float3 apply_whiten_natural(float3 rgb, float amount)
+{
+	float a = saturate(amount);
+	if (a < 0.001)
+		return rgb;
+	float3 lifted = whiten_skin(rgb, a);
+	// soft-light 与原色混合，保留皮肤纹理色相起伏
+	float3 veil = float3(0.90, 0.88, 0.86);
+	float3 soft = soft_light_blend(rgb, veil);
+	float w = a * a * (3.0 - 2.0 * a) * 0.35;
+	return lerp(lifted, lerp(lifted, soft, 0.25), w * 0.15);
+}
+
+/** 全画面肤色 mask：磨皮/美白/遮瑕不锁在脸框。 */
+float classic_skin_mask(float2 uv, float3 rgb)
 {
 	float skin = skin_likelihood(rgb, skin_sensitivity);
 	float2 ps = safe_pixel_size();
@@ -392,24 +494,62 @@ float build_beauty_mask(float2 uv, float3 rgb)
 	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(0, -ps.y)).rgb, skin_sensitivity);
 	skin += skin_likelihood(image.Sample(def_sampler, uv + float2(0, ps.y)).rgb, skin_sensitivity);
 	skin = saturate(skin / 5.0);
+	skin = smoothstep(0.08, 0.78, skin);
 
-	float fallback = face_prior_fallback(uv, face_priority);
-	float lm_face = landmark_face_mask(uv, face_box);
-
-	float mask;
+	float face_fill = 0.0;
 	if (landmark_valid > 0.5) {
-		mask = lm_face * lerp(0.55, 1.0, skin);
+		face_fill = landmark_face_mask(uv, face_box) * saturate(face_priority);
 	} else {
-		mask = skin * fallback;
-		mask = smoothstep(0.08, 0.75, mask);
+		face_fill = face_prior_fallback(uv, face_priority) * 0.65;
+	}
+	skin = saturate(skin + face_fill * (1.0 - skin) * 0.22);
+	return skin;
+}
+
+/**
+ * 分区采样：x=soften y=whiten z=protect
+ * classic=全身肤色；parsing 仅在脸 crop 内补强。
+ * 五官保护优先用 Vision 轮廓栅格（贴合眼/眉/嘴），椭圆只作弱兜底。
+ */
+float4 partition_weights(float2 uv, float classic)
+{
+	float soften_m = classic;
+	float whiten_m = classic;
+	float protect_m = 0.0;
+
+	float3 parsed = float3(0, 0, 0);
+	if (parsing_valid > 0.5 || contour_protect_valid > 0.5) {
+		float2 box_xy = parsing_face_box.xy;
+		float2 box_wh = max(parsing_face_box.zw, float2(0.001, 0.001));
+		float2 local = (uv - box_xy) / box_wh;
+		float inside = step(0.0, local.x) * step(local.x, 1.0) *
+			       step(0.0, local.y) * step(local.y, 1.0);
+		float2 d = abs(local - 0.5) * 2.0;
+		float feather = 1.0 - smoothstep(0.88, 1.0, max(d.x, d.y));
+		parsed = parsing_mask.Sample(def_sampler, saturate(local)).rgb *
+			 inside * feather;
 	}
 
+	if (parsing_valid > 0.5) {
+		float ps = saturate(parsing_strength);
+		soften_m = max(classic, parsed.r * ps);
+		whiten_m = max(classic, parsed.g * ps);
+	}
+
+	protect_m = parsed.b * saturate(protect_features);
+
+	float ellipse_gate = (1.0 - saturate(contour_protect_valid)) *
+			     saturate(protect_features) *
+			     saturate(landmark_valid);
 	float eye_l = soft_ellipse(uv, left_eye_roi);
 	float eye_r = soft_ellipse(uv, right_eye_roi);
 	float mouth_m = soft_ellipse(uv, mouth_roi);
 	float features = max(eye_l, max(eye_r, mouth_m));
-	mask *= 1.0 - features * saturate(protect_features) * saturate(landmark_valid) * 0.92;
-	return saturate(mask);
+	protect_m = saturate(max(protect_m, features * ellipse_gate * 0.85));
+
+	soften_m = saturate(soften_m * (1.0 - protect_m * 0.94));
+	whiten_m = saturate(whiten_m * (1.0 - protect_m * 0.90));
+	return float4(soften_m, whiten_m, protect_m, 0.0);
 }
 
 float4 PSBeautify(VertOut vert_in) : TARGET
@@ -419,16 +559,24 @@ float4 PSBeautify(VertOut vert_in) : TARGET
 
 	float4 orig4 = image.Sample(def_sampler, uv);
 	float3 I = orig4.rgb;
-	float mask = build_beauty_mask(uv, I);
-	float4 mask_view = float4(mask, mask, mask, orig4.a);
+
+	float classic = classic_skin_mask(uv, I);
+	float4 parts = partition_weights(uv, classic);
+	float soften_m = parts.x;
+	float whiten_m = parts.y;
+	float4 mask_view = float4(parts.xyz, orig4.a);
 
 	float strength = saturate(master_strength);
-	float soften_amt = saturate(soften * strength);
-	float whiten_amt = saturate(whiten * strength);
-	float blemish_amt = saturate(blemish * strength);
+	// 响应曲线：同样滑条更克制，减少「盖章感」
+	float soften_lin = saturate(soften * strength);
+	float whiten_lin = saturate(whiten * strength);
+	float blemish_lin = saturate(blemish * strength);
+	float soften_amt = soften_lin * soften_lin * (3.0 - 2.0 * soften_lin);
+	float whiten_amt = whiten_lin * whiten_lin * (3.0 - 2.0 * whiten_lin);
+	float blemish_amt = blemish_lin;
 
-	// 祛瑕疵需要足够平滑的 LF；即使磨皮滑条较低也抬一档导向
-	float guide_amt = max(soften_amt, max(whiten_amt * 0.45, blemish_amt * 0.85));
+	// 美白不再驱动大半径磨皮（否则一美白就糊成面膜）
+	float guide_amt = max(soften_amt, blemish_amt * 0.75);
 	guide_amt = max(guide_amt, 0.001);
 
 	float3 LF = guided_lowfreq(uv, I, guide_amt);
@@ -437,21 +585,24 @@ float4 PSBeautify(VertOut vert_in) : TARGET
 	float3 HF = I - MF_full;
 
 	float spot = blemish_weight(I, LF, MF);
-	float heal = saturate(spot * blemish_amt * mask);
+	float heal = saturate(spot * blemish_amt * soften_m);
 
-	// 磨皮：瑕疵处更狠地掐掉中/高频残差
-	float mid_keep = lerp(0.92, 0.55, soften_amt);
-	float hf_keep = lerp(1.0, saturate(detail_preserve), soften_amt);
-	mid_keep *= 1.0 - heal * 0.65;
-	hf_keep *= 1.0 - heal * 0.92;
+	// 多保中频体积与高频肤质，避免塑料脸
+	float mid_keep = lerp(0.97, 0.78, soften_amt);
+	float hf_keep = lerp(1.0, max(saturate(detail_preserve), 0.50), soften_amt * 0.90);
+	mid_keep *= 1.0 - heal * 0.55;
+	hf_keep *= 1.0 - heal * 0.88;
 
-	// 美白打在低频；瑕疵区再向干净 LF 强拉（疗伤笔）
-	float3 LF_w = whiten_skin(LF, whiten_amt * mask);
-	float3 rebuilt = LF_w + MF * mid_keep + HF * hf_keep;
-	rebuilt = lerp(rebuilt, LF_w, heal * 0.85);
+	// 1) 先磨皮：在未美白的低频上重建，保留原本肤色起伏
+	float3 softened = LF + MF * mid_keep + HF * hf_keep;
+	softened = lerp(softened, LF, heal * 0.72);
+	float soften_mix = saturate(soften_m * soften_amt * 0.82);
+	float3 base = lerp(I, softened, soften_mix);
 
-	float mix_w = saturate(mask * max(soften_amt, max(whiten_amt, blemish_amt)));
-	float3 color = lerp(I, rebuilt, mix_w);
+	// 2) 再美白：独立轻混，不在 LF 上先刷白再整块贴回
+	float3 whitened = apply_whiten_natural(base, whiten_amt);
+	float whiten_mix = saturate(whiten_m * whiten_amt * 0.62);
+	float3 color = lerp(base, whitened, whiten_mix);
 
 	float4 beauty = float4(color, orig4.a);
 	return lerp(beauty, mask_view, step(0.5, show_mask));

@@ -30,7 +30,17 @@ struct FaceLandmarks {
 	FacePartRoi left_eye;
 	FacePartRoi right_eye;
 	FacePartRoi mouth;
-	bool has_parts = false; ///< 是否填充了五官 ROI
+	FacePartRoi chin;       ///< 下巴尖控制点
+	FacePartRoi left_cheek; ///< 左脸颊
+	FacePartRoi right_cheek;
+	bool has_parts = false;
+
+	/** Vision 五官轮廓（图像 UV），用于贴合保护区栅格化。 */
+	std::vector<Vec2> left_eye_contour;
+	std::vector<Vec2> right_eye_contour;
+	std::vector<Vec2> mouth_contour;
+	std::vector<Vec2> left_brow_contour;
+	std::vector<Vec2> right_brow_contour;
 };
 
 /**

@@ -19,13 +19,16 @@
 
 namespace beatify::obs_adapter {
 
-/** 传给 shader 的 Vision ROI 快照（渲染线程只读拷贝）。 */
+/** 传给 shader 的 Vision ROI / 网格控制点快照。 */
 struct LandmarkRoiUniforms {
 	bool valid = false;
-	float face_box[4] = {0.2f, 0.1f, 0.6f, 0.7f}; // x,y,w,h
-	float left_eye[4] = {0.f, 0.f, 0.f, 0.f};     // cx,cy,rx,ry
+	float face_box[4] = {0.2f, 0.1f, 0.6f, 0.7f};
+	float left_eye[4] = {0.f, 0.f, 0.f, 0.f};
 	float right_eye[4] = {0.f, 0.f, 0.f, 0.f};
 	float mouth[4] = {0.f, 0.f, 0.f, 0.f};
+	float chin[4] = {0.f, 0.f, 0.f, 0.f};        // cx,cy,rx,ry
+	float left_cheek[4] = {0.f, 0.f, 0.f, 0.f};
+	float right_cheek[4] = {0.f, 0.f, 0.f, 0.f};
 };
 
 struct FilterContext {
@@ -37,6 +40,11 @@ struct FilterContext {
 	gs_eparam_t *soften_param = nullptr;
 	gs_eparam_t *whiten_param = nullptr;
 	gs_eparam_t *blemish_param = nullptr;
+	gs_eparam_t *parsing_strength_param = nullptr;
+	gs_eparam_t *parsing_valid_param = nullptr;
+	gs_eparam_t *parsing_box_param = nullptr;
+	gs_eparam_t *parsing_mask_param = nullptr;
+	gs_eparam_t *contour_protect_param = nullptr;
 	gs_eparam_t *master_param = nullptr;
 	gs_eparam_t *detail_param = nullptr;
 	gs_eparam_t *skin_param = nullptr;
@@ -53,9 +61,14 @@ struct FilterContext {
 	gs_eparam_t *protect_features_param = nullptr;
 	gs_eparam_t *slim_face_param = nullptr;
 	gs_eparam_t *big_eye_param = nullptr;
+	gs_eparam_t *chin_param = nullptr;
+	gs_eparam_t *chin_roi_param = nullptr;
+	gs_eparam_t *left_cheek_param = nullptr;
+	gs_eparam_t *right_cheek_param = nullptr;
 
 	gs_texrender_t *texrender = nullptr;
 	gs_stagesurf_t *stagesurface = nullptr;
+	gs_texture_t *parsing_texture = nullptr;
 	uint32_t capture_w = 0;
 	uint32_t capture_h = 0;
 
@@ -68,6 +81,16 @@ struct FilterContext {
 	std::vector<FaceLandmarks> landmarks;
 	std::vector<Vec2> debug_points;
 	LandmarkRoiUniforms roi_uniforms;
+
+	// BiSeNet 皮肤 mask（异步写、渲染读）
+	std::mutex parsing_mutex;
+	bool parsing_pending_upload = false;
+	bool parsing_has_frame = false;
+	bool contour_protect_ready = false; ///< 已栅格化眼/眉/嘴轮廓
+	float parsing_box[4] = {0.f, 0.f, 0.f, 0.f};
+	std::vector<uint8_t> parsing_bgra; ///< BGRA：R=soften G=whiten B=protect
+	int parsing_w = 0;
+	int parsing_h = 0;
 };
 
 void register_filter();

@@ -1,6 +1,6 @@
 /**
  * @file vision_landmarks.mm
- * @brief Apple Vision 关键点：输出调试点 + 五官 ROI。
+ * @brief Apple Vision 关键点：调试点 + 五官/脸颊/下巴控制点。
  */
 
 #import <Foundation/Foundation.h>
@@ -10,6 +10,7 @@
 #include "backends/metal/vision_landmarks.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace beatify::vision {
 namespace {
@@ -19,11 +20,9 @@ void append_region(VNFaceLandmarkRegion2D *region, CGRect faceBox,
 {
 	if (!region || region.pointCount == 0)
 		return;
-
 	const CGPoint *pts = region.normalizedPoints;
 	if (!pts)
 		return;
-
 	for (NSUInteger i = 0; i < region.pointCount; ++i) {
 		const float x = static_cast<float>(
 			faceBox.origin.x + pts[i].x * faceBox.size.width);
@@ -40,6 +39,69 @@ std::vector<Vec2> region_points(VNFaceLandmarkRegion2D *region, CGRect faceBox)
 	return pts;
 }
 
+/** 从轮廓点估计下巴尖 + 左右脸颊。坐标系：左上原点归一化。 */
+void fill_jaw_controls(const std::vector<Vec2> &contour, const Rect2f &bbox,
+		       FaceLandmarks &lm)
+{
+	if (contour.size() < 3) {
+		// 回退：用 bbox 估
+		lm.chin.center = {bbox.x + bbox.w * 0.5f,
+				  bbox.y + bbox.h * 0.92f};
+		lm.chin.radius = {bbox.w * 0.18f, bbox.h * 0.16f};
+		lm.chin.valid = true;
+		lm.left_cheek.center = {bbox.x + bbox.w * 0.18f,
+					bbox.y + bbox.h * 0.55f};
+		lm.left_cheek.radius = {bbox.w * 0.14f, bbox.h * 0.16f};
+		lm.left_cheek.valid = true;
+		lm.right_cheek.center = {bbox.x + bbox.w * 0.82f,
+					 bbox.y + bbox.h * 0.55f};
+		lm.right_cheek.radius = {bbox.w * 0.14f, bbox.h * 0.16f};
+		lm.right_cheek.valid = true;
+		return;
+	}
+
+	// 下巴：y 最大（最靠下）
+	Vec2 chin = contour[0];
+	for (const auto &p : contour) {
+		if (p.y > chin.y)
+			chin = p;
+	}
+	lm.chin.center = chin;
+	lm.chin.radius = {bbox.w * 0.20f, bbox.h * 0.18f};
+	lm.chin.valid = true;
+
+	const float mid_y0 = bbox.y + bbox.h * 0.42f;
+	const float mid_y1 = bbox.y + bbox.h * 0.72f;
+	Vec2 left = chin;
+	Vec2 right = chin;
+	left.x = 1.f;
+	right.x = 0.f;
+	bool has_l = false, has_r = false;
+	for (const auto &p : contour) {
+		if (p.y < mid_y0 || p.y > mid_y1)
+			continue;
+		if (p.x < left.x) {
+			left = p;
+			has_l = true;
+		}
+		if (p.x > right.x) {
+			right = p;
+			has_r = true;
+		}
+	}
+	if (!has_l)
+		left = {bbox.x + bbox.w * 0.18f, bbox.y + bbox.h * 0.55f};
+	if (!has_r)
+		right = {bbox.x + bbox.w * 0.82f, bbox.y + bbox.h * 0.55f};
+
+	lm.left_cheek.center = left;
+	lm.left_cheek.radius = {bbox.w * 0.15f, bbox.h * 0.17f};
+	lm.left_cheek.valid = true;
+	lm.right_cheek.center = right;
+	lm.right_cheek.radius = {bbox.w * 0.15f, bbox.h * 0.17f};
+	lm.right_cheek.valid = true;
+}
+
 } // namespace
 
 std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
@@ -52,10 +114,8 @@ std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
 	@autoreleasepool {
 		CVPixelBufferRef pixelBuffer = nullptr;
 		const NSDictionary *attrs = @{
-			(NSString *)
-			kCVPixelBufferIOSurfacePropertiesKey : @{},
+			(NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
 		};
-
 		CVReturn cvRet = CVPixelBufferCreateWithBytes(
 			kCFAllocatorDefault, width, height,
 			kCVPixelFormatType_32BGRA, (void *)bgra, stride, nullptr,
@@ -82,7 +142,6 @@ std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
 
 			FaceLandmarks lm;
 			const CGRect box = face.boundingBox;
-
 			lm.bbox.x = static_cast<float>(box.origin.x);
 			lm.bbox.y = static_cast<float>(1.0 - box.origin.y -
 						       box.size.height);
@@ -94,26 +153,36 @@ std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
 			if (!landmarks)
 				continue;
 
-			// 调试用全点
 			if (landmarks.allPoints)
 				append_region(landmarks.allPoints, box, lm.points);
 
-			// 五官分区（相对 bbox → 整图像素坐标后估 ROI）
 			auto left_eye = region_points(landmarks.leftEye, box);
 			auto right_eye = region_points(landmarks.rightEye, box);
 			auto mouth = region_points(landmarks.outerLips, box);
 			if (mouth.empty())
 				mouth = region_points(landmarks.innerLips, box);
+			auto left_brow = region_points(landmarks.leftEyebrow, box);
+			auto right_brow =
+				region_points(landmarks.rightEyebrow, box);
+			auto contour = region_points(landmarks.faceContour, box);
 
-			// pad 略紧：保护五官但不掏空大半张脸，否则磨皮/美白几乎看不见
-			lm.left_eye = make_part_roi(left_eye, 1.25f, 0.014f);
-			lm.right_eye = make_part_roi(right_eye, 1.25f, 0.014f);
-			lm.mouth = make_part_roi(mouth, 1.20f, 0.016f);
+			lm.left_eye_contour = left_eye;
+			lm.right_eye_contour = right_eye;
+			lm.mouth_contour = mouth;
+			lm.left_brow_contour = left_brow;
+			lm.right_brow_contour = right_brow;
+
+			// Warp 仍用轻量椭圆；保护区改走轮廓 mask
+			lm.left_eye = make_part_roi(left_eye, 1.12f, 0.012f);
+			lm.right_eye = make_part_roi(right_eye, 1.12f, 0.012f);
+			lm.mouth = make_part_roi(mouth, 1.10f, 0.014f);
 			if (lm.mouth.valid)
-				lm.mouth.radius.y *= 1.08f;
+				lm.mouth.radius.y *= 1.05f;
+
+			fill_jaw_controls(contour, lm.bbox, lm);
 
 			lm.has_parts = lm.left_eye.valid || lm.right_eye.valid ||
-				       lm.mouth.valid;
+				       lm.mouth.valid || lm.chin.valid;
 
 			if (lm.points.empty()) {
 				append_region(landmarks.faceContour, box, lm.points);
@@ -126,7 +195,6 @@ std::vector<FaceLandmarks> detect_landmarks_bgra(const uint8_t *bgra, int width,
 				result.push_back(std::move(lm));
 		}
 	}
-
 	return result;
 }
 

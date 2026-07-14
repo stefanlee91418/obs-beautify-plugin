@@ -107,19 +107,23 @@ struct BackendCapabilities {
 struct BeautyParams {
 	bool enabled = true;              ///< 总开关
 	float master_strength = 1.f;      ///< 总强度，乘到各分项上
-	float soften = 0.35f;             ///< 磨皮强度
-	float whiten = 0.20f;             ///< 美白强度
+	float soften = 0.45f;             ///< 磨皮强度
+	float whiten = 0.22f;             ///< 美白强度
 	float blemish = 0.55f;            ///< 祛瑕疵（斑点/痘印局部拉回低频）
-	float slim_face = 0.f;            ///< 瘦脸（依赖关键点 Warp）
-	float big_eye = 0.f;              ///< 大眼（依赖关键点 Warp）
-	float detail_preserve = 0.50f;    ///< 高频细节保留，抑制“塑料脸”
-	float skin_sensitivity = 0.55f;   ///< 肤色识别宽容度（越高 mask 越大）
-	float face_priority = 0.70f;      ///< 脸部中心先验权重（抑制手/脖子以外区域）
-	bool show_mask = false;           ///< 调试：直接显示皮肤/脸部 mask
-	bool show_landmarks = false;      ///< 调试：叠加 Vision 人脸关键点
-	bool protect_features = true;     ///< 避开眼/嘴，不在其上磨皮美白
-	bool performance_mode = true;     ///< 性能模式：检测降频等
-	int detect_interval_frames = 3;   ///< 每隔 N 帧做一次完整人脸检测
+	bool use_parsing = true;          ///< BiSeNet 皮肤分割（替代肤色启发式）
+	float parsing_strength = 0.85f;   ///< 解析 mask 与经典 mask 的混合
+	float slim_face = 0.15f;          ///< 瘦脸（网格 Warp）
+	float big_eye = 0.20f;            ///< 大眼
+	float chin = 0.12f;               ///< 下巴（收尖/上提）
+	float landmark_smooth = 0.55f;    ///< 关键点时序平滑（越大越稳）
+	float detail_preserve = 0.58f;    ///< 高频细节保留
+	float skin_sensitivity = 0.55f;
+	float face_priority = 0.70f;
+	bool show_mask = false;
+	bool show_landmarks = false;
+	bool protect_features = true;
+	bool performance_mode = true;
+	int detect_interval_frames = 3;
 };
 
 /** @brief BackendKind → 日志/UI 短名称。 */

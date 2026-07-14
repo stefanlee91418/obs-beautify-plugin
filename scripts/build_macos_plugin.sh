@@ -8,6 +8,7 @@ LIBOBS_INC="${ROOT}/third_party/obs-studio/libobs"
 OUT_DIR="${ROOT}/dist/obs-beatify.plugin"
 BUILD_DIR="${ROOT}/build/macos-plugin"
 ARCH="$(uname -m)"
+ORT_PREFIX="$(brew --prefix onnxruntime 2>/dev/null || true)"
 
 if [[ ! -d "${OBS_FW}/libobs.framework" ]]; then
   echo "OBS not found at ${OBS_APP}" >&2
@@ -19,9 +20,22 @@ if [[ ! -f "${LIBOBS_INC}/obs-module.h" ]]; then
   exit 1
 fi
 
+if [[ -z "${ORT_PREFIX}" || ! -d "${ORT_PREFIX}" ]]; then
+  echo "onnxruntime not found. Install: brew install onnxruntime" >&2
+  exit 1
+fi
+
+if [[ ! -f "${ROOT}/data/models/bisenet_resnet18.onnx" ]]; then
+  echo "Missing BiSeNet model: data/models/bisenet_resnet18.onnx" >&2
+  echo "Download:" >&2
+  echo "  mkdir -p data/models && curl -L -o data/models/bisenet_resnet18.onnx \\" >&2
+  echo "    https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx" >&2
+  exit 1
+fi
 mkdir -p "${BUILD_DIR}" \
   "${OUT_DIR}/Contents/MacOS" \
-  "${OUT_DIR}/Contents/Resources/locale"
+  "${OUT_DIR}/Contents/Resources/locale" \
+  "${OUT_DIR}/Contents/Resources/models"
 
 CXXFLAGS=(
   -std=c++17
@@ -34,9 +48,11 @@ CXXFLAGS=(
   -I "${LIBOBS_INC}"
   -I "${ROOT}/third_party/simde"
   -I "${ROOT}/third_party"
+  -I "${ORT_PREFIX}/include/onnxruntime"
   -F "${OBS_FW}"
   -DBEATIFY_WITH_CPU=1
   -DBEATIFY_WITH_METAL=1
+  -DBEATIFY_WITH_ONNX=1
 )
 
 OBJCFLAGS=(
@@ -51,6 +67,7 @@ CORE_SRCS=(
   "${ROOT}/src/backends/cpu/cpu_backend.cpp"
   "${ROOT}/src/backends/cpu/cpu_importer.cpp"
   "${ROOT}/src/backends/metal/metal_backend.cpp"
+  "${ROOT}/src/backends/onnx/bisenet_parser.cpp"
 )
 
 PLUGIN_SRCS=(
@@ -66,7 +83,6 @@ for src in "${CORE_SRCS[@]}" "${PLUGIN_SRCS[@]}"; do
   OBJS+=("${obj}")
 done
 
-# Vision 关键点（Objective-C++）
 VISION_SRC="${ROOT}/src/backends/metal/vision_landmarks.mm"
 VISION_OBJ="${BUILD_DIR}/vision_landmarks.o"
 echo "OBJCXX vision_landmarks.mm"
@@ -75,19 +91,29 @@ OBJS+=("${VISION_OBJ}")
 
 BIN="${OUT_DIR}/Contents/MacOS/obs-beatify"
 echo "LINK obs-beatify"
+# 不要拷贝/改写 Homebrew 的 libonnxruntime：install_name_tool 会破坏签名，
+# OBS 加载时系统直接 SIGKILL (Code Signature Invalid)。
 clang++ -bundle \
   -arch "${ARCH}" \
   -fobjc-arc \
   -F "${OBS_FW}" \
+  -L "${ORT_PREFIX}/lib" \
+  -lonnxruntime \
   -framework libobs \
   -framework Foundation \
   -framework Vision \
   -framework CoreVideo \
   -framework CoreMedia \
+  -framework CoreML \
+  -Wl,-rpath,"${ORT_PREFIX}/lib" \
   -Wl,-rpath,"@executable_path/../Frameworks" \
   -Wl,-rpath,"${OBS_FW}" \
   -o "${BIN}" \
   "${OBJS[@]}"
+
+# 仅签名插件本体（依赖库沿用 brew 原签名）
+codesign --force --sign - "${BIN}"
+codesign --force --deep --sign - "${OUT_DIR}"
 
 cat > "${OUT_DIR}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -118,16 +144,21 @@ PLIST
 
 cp "${ROOT}/data/beautify.effect" "${OUT_DIR}/Contents/Resources/"
 cp "${ROOT}/data/locale/"*.ini "${OUT_DIR}/Contents/Resources/locale/"
+cp "${ROOT}/data/models/bisenet_resnet18.onnx" "${OUT_DIR}/Contents/Resources/models/"
 
 INSTALL_DIR="${HOME}/Library/Application Support/obs-studio/plugins"
 mkdir -p "${INSTALL_DIR}"
 rm -rf "${INSTALL_DIR}/obs-beatify.plugin"
 cp -R "${OUT_DIR}" "${INSTALL_DIR}/obs-beatify.plugin"
+# cp 后重新 ad-hoc 签名
+codesign --force --sign - "${INSTALL_DIR}/obs-beatify.plugin/Contents/MacOS/obs-beatify"
+codesign --force --deep --sign - "${INSTALL_DIR}/obs-beatify.plugin"
+rm -f "${INSTALL_DIR}/obs-beatify.plugin/Contents/MacOS/libonnxruntime"* 2>/dev/null || true
 
 echo
 echo "Built: ${OUT_DIR}"
 echo "Installed: ${INSTALL_DIR}/obs-beatify.plugin"
 file "${BIN}"
-otool -L "${BIN}" | head -20
+otool -L "${BIN}" | head -25
 echo
-echo "Restart OBS → 滤镜「美颜」→ 勾选「是否显示关键点 (Vision)」"
+echo "Restart OBS（正常模式，不要安全模式）→ 滤镜「美颜」"
