@@ -1,0 +1,254 @@
+//==============================================================================
+// beautify.effect — 肤色 mask + 五官避让 + 大眼/瘦脸 Warp
+//==============================================================================
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float soften;
+uniform float whiten;
+uniform float master_strength;
+uniform float detail_preserve;
+uniform float skin_sensitivity;
+uniform float face_priority;
+uniform float show_mask;
+uniform float texture_width;
+uniform float texture_height;
+
+uniform float landmark_valid;
+uniform float4 face_box;      // x, y, w, h
+uniform float4 left_eye_roi;  // cx, cy, rx, ry
+uniform float4 right_eye_roi;
+uniform float4 mouth_roi;
+uniform float protect_features;
+
+uniform float slim_face; // [0,1]
+uniform float big_eye;   // [0,1]
+
+sampler_state def_sampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+struct VertOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertOut VSDefault(VertInOut vert_in)
+{
+	VertOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+float2 safe_pixel_size()
+{
+	float w = max(texture_width, 1.0);
+	float h = max(texture_height, 1.0);
+	return float2(1.0 / w, 1.0 / h);
+}
+
+float3 rgb_to_ycbcr(float3 rgb)
+{
+	float y = dot(rgb, float3(0.299, 0.587, 0.114));
+	float cb = (rgb.b - y) * 0.564 + 0.5;
+	float cr = (rgb.r - y) * 0.713 + 0.5;
+	return float3(y, cb, cr);
+}
+
+float3 ycbcr_to_rgb(float3 ycc)
+{
+	float y = ycc.x;
+	float cb = ycc.y - 0.5;
+	float cr = ycc.z - 0.5;
+	float r = y + 1.403 * cr;
+	float g = y - 0.344 * cb - 0.714 * cr;
+	float b = y + 1.773 * cb;
+	return saturate(float3(r, g, b));
+}
+
+float skin_likelihood(float3 rgb, float sensitivity)
+{
+	float3 ycc = rgb_to_ycbcr(rgb);
+	float y = ycc.x;
+	float cb = ycc.y;
+	float cr = ycc.z;
+
+	float y_w = smoothstep(0.05, 0.18, y) * (1.0 - smoothstep(0.92, 0.99, y));
+	float cb_half = lerp(0.06, 0.12, sensitivity);
+	float cr_half = lerp(0.05, 0.11, sensitivity);
+	float cb_w = 1.0 - smoothstep(cb_half * 0.35, cb_half, abs(cb - 0.42));
+	float cr_w = 1.0 - smoothstep(cr_half * 0.35, cr_half, abs(cr - 0.60));
+	float rgb_w = smoothstep(0.0, 0.08, rgb.r - rgb.g) *
+		      smoothstep(-0.05, 0.06, rgb.g - rgb.b);
+	return saturate(cb_w * cr_w * y_w * lerp(0.65, 1.0, rgb_w));
+}
+
+float face_prior_fallback(float2 uv, float priority)
+{
+	float2 center = float2(0.50, 0.38);
+	float2 radius = float2(0.30, 0.36);
+	float2 d = (uv - center) / radius;
+	float ell = 1.0 - saturate(dot(d, d));
+	ell = smoothstep(0.0, 0.85, ell);
+	return lerp(1.0, ell, saturate(priority));
+}
+
+float soft_ellipse(float2 uv, float4 roi)
+{
+	float2 c = roi.xy;
+	float2 r = float2(max(roi.z, 0.001), max(roi.w, 0.001));
+	float2 d = (uv - c) / r;
+	float e = 1.0 - saturate(dot(d, d));
+	return smoothstep(0.0, 0.65, e);
+}
+
+float landmark_face_mask(float2 uv, float4 box)
+{
+	float2 c = box.xy + box.zw * 0.5;
+	float2 r = box.zw * float2(0.58, 0.62);
+	return soft_ellipse(uv, float4(c, r));
+}
+
+/**
+ * 大眼：在眼周把采样点往瞳孔方向收缩 → 画面看起来放大。
+ * amount 建议 0~1，内部限制最大放大约 30%。
+ */
+float2 warp_big_eye(float2 uv, float4 eye, float amount)
+{
+	float am = saturate(amount);
+	if (am < 0.001 || eye.z < 0.0005 || eye.w < 0.0005)
+		return uv;
+
+	float2 c = eye.xy;
+	float2 r = eye.zw * 2.2;
+	float2 d = (uv - c) / float2(max(r.x, 0.001), max(r.y, 0.001));
+	float fall = 1.0 - smoothstep(0.0, 1.0, dot(d, d));
+	float mag = 1.0 - am * 0.30 * fall;
+	return c + (uv - c) * mag;
+}
+
+/**
+ * 瘦脸：在脸颊纵向条带内，把水平采样点往脸中线拉。
+ * 不依赖额外 cheek 点，用 face_box + 眼部高度估脸颊带。
+ */
+float2 warp_slim_face(float2 uv, float4 box, float amount)
+{
+	float am = saturate(amount);
+	if (am < 0.001 || box.z < 0.01 || box.w < 0.01)
+		return uv;
+
+	float2 origin = box.xy;
+	float2 size = box.zw;
+	float2 mid = origin + size * 0.5;
+
+	float ny = (uv.y - origin.y) / max(size.y, 0.001);
+	// 脸颊大致在眼睛下方到嘴上方
+	float band = smoothstep(0.28, 0.42, ny) * (1.0 - smoothstep(0.68, 0.82, ny));
+
+	float nx = abs(uv.x - mid.x) / max(size.x * 0.5, 0.001);
+	float side = smoothstep(0.15, 0.45, nx) * (1.0 - smoothstep(0.95, 1.25, nx));
+
+	float weight = band * side;
+	float2 out_uv = uv;
+	out_uv.x = uv.x - (uv.x - mid.x) * am * 0.42 * weight;
+	return out_uv;
+}
+
+float2 apply_warp(float2 uv)
+{
+	float strength = saturate(master_strength) * saturate(landmark_valid);
+	float2 w = uv;
+	w = warp_big_eye(w, left_eye_roi, big_eye * strength);
+	w = warp_big_eye(w, right_eye_roi, big_eye * strength);
+	w = warp_slim_face(w, face_box, slim_face * strength);
+	return saturate(w);
+}
+
+float4 sample_blur(float2 uv)
+{
+	float2 ps = safe_pixel_size() * 1.5;
+	float4 c = image.Sample(def_sampler, uv) * 4.0;
+	c += image.Sample(def_sampler, uv + float2(-ps.x, 0));
+	c += image.Sample(def_sampler, uv + float2(ps.x, 0));
+	c += image.Sample(def_sampler, uv + float2(0, -ps.y));
+	c += image.Sample(def_sampler, uv + float2(0, ps.y));
+	c += image.Sample(def_sampler, uv + float2(-ps.x, -ps.y)) * 0.5;
+	c += image.Sample(def_sampler, uv + float2(ps.x, -ps.y)) * 0.5;
+	c += image.Sample(def_sampler, uv + float2(-ps.x, ps.y)) * 0.5;
+	c += image.Sample(def_sampler, uv + float2(ps.x, ps.y)) * 0.5;
+	return c / 10.0;
+}
+
+float3 whiten_skin(float3 rgb, float amount)
+{
+	float3 ycc = rgb_to_ycbcr(rgb);
+	float mid = smoothstep(0.12, 0.82, ycc.x);
+	ycc.x = saturate(ycc.x + amount * 0.18 * mid);
+	ycc.y = lerp(ycc.y, 0.50, amount * 0.12 * mid);
+	ycc.z = lerp(ycc.z, 0.54, amount * 0.10 * mid);
+	return ycbcr_to_rgb(ycc);
+}
+
+float4 PSBeautify(VertOut vert_in) : TARGET
+{
+	float2 uv0 = vert_in.uv;
+	float2 uv = apply_warp(uv0);
+	float2 ps = safe_pixel_size();
+
+	float4 orig = image.Sample(def_sampler, uv);
+
+	float mask = skin_likelihood(orig.rgb, skin_sensitivity);
+	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(-ps.x, 0)).rgb, skin_sensitivity);
+	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(ps.x, 0)).rgb, skin_sensitivity);
+	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(0, -ps.y)).rgb, skin_sensitivity);
+	mask += skin_likelihood(image.Sample(def_sampler, uv + float2(0, ps.y)).rgb, skin_sensitivity);
+	mask = saturate(mask / 5.0);
+
+	float fallback = face_prior_fallback(uv, face_priority);
+	float lm_face = landmark_face_mask(uv, face_box);
+	float face_w = lerp(fallback, lm_face, saturate(landmark_valid));
+	mask *= face_w;
+
+	float eye_l = soft_ellipse(uv, left_eye_roi);
+	float eye_r = soft_ellipse(uv, right_eye_roi);
+	float mouth_m = soft_ellipse(uv, mouth_roi);
+	float features = max(eye_l, max(eye_r, mouth_m));
+	mask *= 1.0 - features * saturate(protect_features) * saturate(landmark_valid);
+
+	mask = smoothstep(0.05, 0.92, saturate(mask));
+
+	float4 mask_view = float4(mask, mask, mask, orig.a);
+
+	float strength = saturate(master_strength);
+	float4 blurred = sample_blur(uv);
+	float3 detail = orig.rgb - blurred.rgb;
+	float3 softened = blurred.rgb + detail * saturate(detail_preserve);
+
+	float soften_w = saturate(soften * strength) * mask;
+	float3 color = lerp(orig.rgb, softened, soften_w);
+
+	float whiten_w = saturate(whiten * strength) * mask;
+	float3 whitened = whiten_skin(color, whiten_w);
+	color = lerp(color, whitened, whiten_w);
+
+	float4 beauty = float4(color, orig.a);
+	return lerp(beauty, mask_view, step(0.5, show_mask));
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSBeautify(vert_in);
+	}
+}

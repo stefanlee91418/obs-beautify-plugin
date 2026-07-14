@@ -1,0 +1,15 @@
+/build/
+/build-*/
+/dist/
+/third_party/obs-studio/
+/third_party/simde/
+/.vs/
+/.idea/
+/cmake-build-*/
+*.o
+*.obj
+*.dll
+*.so
+*.dylib
+*.pdb
+.DS_Store
